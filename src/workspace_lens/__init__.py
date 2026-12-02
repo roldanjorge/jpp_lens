@@ -10,6 +10,18 @@ from jlens.protocol import LensModel
 DEFAULT_DEVICE = "cuda" if t.cuda.is_available() else "cpu"
 
 
+def _is_mxfp4_checkpoint(model_name: str) -> bool:
+    """True when the checkpoint's config declares MXFP4 quantization (gpt-oss)."""
+    from transformers import AutoConfig
+
+    quantization_config = getattr(AutoConfig.from_pretrained(model_name), "quantization_config", None)
+    if quantization_config is None:
+        return False
+    if isinstance(quantization_config, dict):
+        return quantization_config.get("quant_method") == "mxfp4"
+    return getattr(quantization_config, "quant_method", None) == "mxfp4"
+
+
 def get_hf_model(
     model_name: str,
     attn_implementation: str | None = None,
@@ -37,7 +49,15 @@ def get_hf_model(
         # loading attributes from this one: dequantize=True unpacks the FP8 blocks and the FP4
         # experts to bf16 on load.
         from_pretrained_kwargs["quantization_config"] = FineGrainedFP8Config(dequantize=True)
-    hf_model = AutoModelForCausalLM.from_pretrained(
+    elif "quantization_config" not in from_pretrained_kwargs and _is_mxfp4_checkpoint(model_name):
+        from transformers import Mxfp4Config
+
+        # gpt-oss ships MXFP4 experts. Whether transformers keeps them quantized (fused
+        # Triton kernels, no module-level graph for the LRP surgery) or dequantizes them
+        # depends on the GPU and on the `kernels` package; always dequantize to bf16 so
+        # every fit and eval of one model sees the same weights and the same experts class.
+        from_pretrained_kwargs["quantization_config"] = Mxfp4Config(dequantize=True)
+    hf_model =AutoModelForCausalLM.from_pretrained(
         model_name,
         dtype=t.bfloat16,
         attn_implementation=attn_implementation,
