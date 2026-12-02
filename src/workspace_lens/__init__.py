@@ -14,7 +14,9 @@ def _is_mxfp4_checkpoint(model_name: str) -> bool:
     """True when the checkpoint's config declares MXFP4 quantization (gpt-oss)."""
     from transformers import AutoConfig
 
-    quantization_config = getattr(AutoConfig.from_pretrained(model_name), "quantization_config", None)
+    quantization_config = getattr(
+        AutoConfig.from_pretrained(model_name), "quantization_config", None
+    )
     if quantization_config is None:
         return False
     if isinstance(quantization_config, dict):
@@ -57,7 +59,7 @@ def get_hf_model(
         # depends on the GPU and on the `kernels` package; always dequantize to bf16 so
         # every fit and eval of one model sees the same weights and the same experts class.
         from_pretrained_kwargs["quantization_config"] = Mxfp4Config(dequantize=True)
-    hf_model =AutoModelForCausalLM.from_pretrained(
+    hf_model = AutoModelForCausalLM.from_pretrained(
         model_name,
         dtype=t.bfloat16,
         attn_implementation=attn_implementation,

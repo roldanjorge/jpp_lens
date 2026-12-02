@@ -57,7 +57,9 @@ def test_patch_set_is_exactly_the_residual_norms_and_the_routed_experts(tiny_gpt
     assert report.mlp_rule == [] and report.moe_gates == [] and report.mhc == []
     assert report.shared_expert_forward_scale == []
     patched = [name for names in report.patched_names().values() for name in names]
-    assert not any("self_attn" in name.split(".") for name in patched)  # attention (and sinks) stock
+    assert not any(
+        "self_attn" in name.split(".") for name in patched
+    )  # attention (and sinks) stock
 
 
 @pytest.mark.parametrize(
@@ -74,7 +76,9 @@ def test_presets_for_other_architectures_refuse_gptoss(tiny_gptoss, mode, family
 
 @pytest.mark.parametrize("num_experts_per_tok", [2, 4])
 @pytest.mark.parametrize("dtype", [t.float32, t.bfloat16])
-def test_r_experts_is_bit_exact_against_the_stock_eager_loop(input_ids_Int_1S, num_experts_per_tok, dtype):
+def test_r_experts_is_bit_exact_against_the_stock_eager_loop(
+    input_ids_Int_1S, num_experts_per_tok, dtype
+):
     """Every rule of the preset only detaches or halves: the patched loop runs the stock ops in
     the stock order, so the final residual is bit-identical (top-2 leaves some experts unhit at
     some tokens; top-4 hits every expert)."""
@@ -97,8 +101,13 @@ def test_expert_loop_reproduces_the_clamps_where_they_bind(input_ids_Int_1S):
         nonlocal binds
         hidden_states = args[0]
         with t.no_grad():
-            gate_up = t.einsum("th,ehc->etc", hidden_states, module.gate_up_proj) + module.gate_up_proj_bias[:, None]
-            binds += int((gate_up[..., ::2] > limit).sum() + (gate_up[..., 1::2].abs() > limit).sum())
+            gate_up = (
+                t.einsum("th,ehc->etc", hidden_states, module.gate_up_proj)
+                + module.gate_up_proj_bias[:, None]
+            )
+            binds += int(
+                (gate_up[..., ::2] > limit).sum() + (gate_up[..., 1::2].abs() > limit).sum()
+            )
 
     handles = []
     for layer in model.model.layers:
@@ -148,12 +157,17 @@ def test_identity_and_half_rules_act_on_the_documented_factors():
         return x.grad
 
     gate_up = x_TN @ experts.gate_up_proj[0] + experts.gate_up_proj_bias[0]
-    assert (gate_up[..., ::2] > experts.limit).any() and (gate_up[..., 1::2].abs() > experts.limit).any()
+    assert (gate_up[..., ::2] > experts.limit).any() and (
+        gate_up[..., 1::2].abs() > experts.limit
+    ).any()
     base = LrpRuleConfig(routed_experts=True)
     for identity, half in [(False, False), (True, False), (False, True), (True, True)]:
         config = dataclasses.replace(base, identity_rule=identity, half_rule=half)
         got = _expert_input_gradient(experts, x_TN, config)
-        assert t.allclose(got, reference_gradient(identity, half), rtol=1e-6, atol=1e-7), (identity, half)
+        assert t.allclose(got, reference_gradient(identity, half), rtol=1e-6, atol=1e-7), (
+            identity,
+            half,
+        )
     # The rules change the gradient (else the test would pass with no rule applied).
     assert not t.allclose(
         _expert_input_gradient(experts, x_TN, base),
@@ -193,9 +207,16 @@ def test_half_rule_halves_the_gate_up_gradient_at_the_last_block(input_ids_Int_1
     weight and bias gradients are exactly halved and the down gradients unchanged."""
     model = build_tiny_gptoss(seed=19)
     experts = model.model.layers[NUM_LAYERS - 1].mlp.experts
-    parameters = [experts.gate_up_proj, experts.gate_up_proj_bias, experts.down_proj, experts.down_proj_bias]
+    parameters = [
+        experts.gate_up_proj,
+        experts.gate_up_proj_bias,
+        experts.down_proj,
+        experts.down_proj_bias,
+    ]
     with_half = _gradients(model, input_ids_Int_1S, R_EXPERTS, parameters)
-    without_half = _gradients(model, input_ids_Int_1S, dataclasses.replace(R_EXPERTS, half_rule=False), parameters)
+    without_half = _gradients(
+        model, input_ids_Int_1S, dataclasses.replace(R_EXPERTS, half_rule=False), parameters
+    )
     assert float(without_half[0].norm()) > 0
     for half, full in zip(with_half[:2], without_half[:2], strict=True):
         assert t.allclose(half, 0.5 * full, rtol=1e-6, atol=0)

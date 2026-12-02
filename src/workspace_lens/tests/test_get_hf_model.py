@@ -16,14 +16,18 @@ class _StopLoad(Exception):
     pass
 
 
-def _captured_from_pretrained_kwargs(monkeypatch: pytest.MonkeyPatch, model_dir: Path, **kwargs) -> dict:
+def _captured_from_pretrained_kwargs(
+    monkeypatch: pytest.MonkeyPatch, model_dir: Path, **kwargs
+) -> dict:
     captured: dict = {}
 
     def fake_from_pretrained(name, **from_pretrained_kwargs):
         captured.update(from_pretrained_kwargs)
         raise _StopLoad
 
-    monkeypatch.setattr(workspace_lens.AutoModelForCausalLM, "from_pretrained", fake_from_pretrained)
+    monkeypatch.setattr(
+        workspace_lens.AutoModelForCausalLM, "from_pretrained", fake_from_pretrained
+    )
     with pytest.raises(_StopLoad):
         workspace_lens.get_hf_model(str(model_dir), **kwargs)
     return captured
@@ -38,7 +42,9 @@ def test_mxfp4_checkpoint_is_loaded_dequantized(tmp_path: Path, monkeypatch: pyt
     assert type(quantization_config).__name__ == "Mxfp4Config" and quantization_config.dequantize
 
 
-def test_unquantized_checkpoint_gets_no_quantization_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_unquantized_checkpoint_gets_no_quantization_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     tiny_gptoss_config().save_pretrained(tmp_path)
     kwargs = _captured_from_pretrained_kwargs(monkeypatch, tmp_path)
     assert "quantization_config" not in kwargs
