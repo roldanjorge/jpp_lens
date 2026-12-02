@@ -245,7 +245,7 @@ def test_mode_presets():
     assert c4.routed_experts and c4.router_detach and c4.mhc_detach and c4.shared_expert_forward_scale == 4.0
     assert c4.shared_expert_scale == 1.0 and not c4.shared_gate_detach  # the x4 is forward, not backward-only
     assert (c4.ln_rule, c4.identity_rule, c4.half_rule) == (True, True, True)
-    assert set(LRP_MODES) == {"none", "rlens", "all-c4+mhc", "r+mhc", "r+moe"}
+    assert set(LRP_MODES) == {"none", "rlens", "all-c4+mhc", "r+mhc", "r+moe", "r+experts"}
     with pytest.raises(ValueError, match="unknown lrp_mode"):
         lrp_rule_config_for_mode("gamma-rule")
 

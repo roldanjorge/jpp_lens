@@ -112,6 +112,12 @@ _SILU_CLASS_NAMES = ("SiLU", "SiLUActivation")
 # ``limit`` attribute), which the patcher reproduces through clamp_swiglu_inputs.
 _KNOWN_FUSED_EXPERTS = ("Qwen3_5MoeExperts", "Qwen3MoeExperts", "DeepseekV4Experts")
 _KNOWN_MOE_BLOCKS = ("Qwen3_5MoeSparseMoeBlock",)
+# gpt-oss's routed experts: a different loop (interleaved gate/up, biases, x @ W, clamped
+# gate * sigmoid(alpha * gate) activation, (up + 1) product), patched by its own forward.
+_KNOWN_GPTOSS_EXPERTS = ("GptOssExperts",)
+# Expert classes whose forward bypasses the module graph the patchers rely on (gpt-oss's MXFP4
+# Triton kernels). The fit must load dequantized weights; these classes are refused.
+_REFUSED_EXPERTS_CLASSES = ("Mxfp4GptOssExperts",)
 # Gated MLPs that ``shared_expert_forward_scale`` multiplies in the FORWARD: DeepSeek-V4's shared expert
 # (``DeepseekV4MLP`` is instantiated only as ``shared_experts``; the routed experts are the fused class above).
 _FORWARD_SCALED_MLP_CLASSES = ("DeepseekV4MLP",)
@@ -228,6 +234,9 @@ def lrp_rule_config_for_mode(lrp_mode: str) -> LrpRuleConfig:
             **base, routed_experts=True, router_detach=True, mhc_detach=True, shared_expert_forward_scale=4.0
         ),
         "r+moe": LrpRuleConfig(**base, **moe),
+        # gpt-oss: the minimal RelP rules applied inside the routed experts (the model has no dense or
+        # shared-expert MLP) and the router's top-k mixing weights detached. No shared-expert knobs.
+        "r+experts": LrpRuleConfig(**base, routed_experts=True, router_detach=True),
     }
     if lrp_mode not in presets:
         raise ValueError(f"unknown lrp_mode {lrp_mode!r}; expected one of {LRP_MODES}")
@@ -329,6 +338,8 @@ _RMSNORM_LRP_FORWARDS = {
     "Qwen3MoeRMSNorm": _qwen2_rmsnorm_lrp_forward,  # byte-identical to Qwen2's
     "DeepseekV4RMSNorm": _qwen2_rmsnorm_lrp_forward,  # byte-identical to Qwen2's
     "Olmo3RMSNorm": _olmo3_rmsnorm_lrp_forward,
+    # Same forward as Olmo3's: (w * (x_f * rsqrt(...))).to(input_dtype), eps attr variance_epsilon.
+    "GptOssRMSNorm": _olmo3_rmsnorm_lrp_forward,
     "Gemma4RMSNorm": _gemma4_rmsnorm_lrp_forward,
 }
 
@@ -453,6 +464,62 @@ def _make_moe_experts_lrp_forward(
                 0, token_idx, current_hidden_states.to(final_hidden_states.dtype)
             )
         return final_hidden_states
+
+    return forward
+
+
+def _make_gptoss_experts_lrp_forward(
+    identity_rule: bool, half_rule: bool, router_detach: bool
+) -> Any:
+    """The reference ``GptOssExperts`` loop with the RelP rules inside each expert.
+
+    Per expert: ``gate_up = x @ W_gu + b_gu``; ``gate, up`` are its even and odd columns;
+    ``gate <= limit``, ``|up| <= limit``; ``glu = gate * sigmoid(alpha * gate)``; the product
+    ``(up + 1) * glu``; then ``@ W_d + b_d`` and the routing weight. The rules:
+
+    - identity rule: ``sigmoid(alpha * gate)`` (on the clamped gate) is a constant, so
+      ``glu`` is linear in ``gate`` for the backward (RelP's identity rule for ``z * g(z)``);
+    - half rule: the gradient of the product ``(up + 1) * glu`` is halved, so relevance is
+      split evenly between the ``up + 1`` factor and the ``glu`` factor (the ``+ 1`` is a
+      bias on the ``up`` factor, as a bias of a linear layer is);
+    - router detach: the top-k routing weights are constants.
+
+    Every op is the stock op in the stock order, so with the rules off or on the values are
+    those of the eager stock loop (the detaches change only the gradients). Against a stock
+    forward dispatched to a grouped / batched experts implementation, the values are equal up
+    to reduction-order dust."""
+
+    def forward(
+        self: Any, hidden_states: Tensor, router_indices: Tensor, routing_weights: Tensor
+    ) -> Tensor:
+        if router_detach:
+            routing_weights = routing_weights.detach()
+        next_states = t.zeros_like(hidden_states, dtype=hidden_states.dtype, device=hidden_states.device)
+        with t.no_grad():
+            expert_mask = nn.functional.one_hot(router_indices, num_classes=self.num_experts)
+            expert_mask = expert_mask.permute(2, 1, 0)
+            expert_hit = t.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+        for expert_idx in expert_hit:
+            expert_idx = expert_idx[0]
+            if expert_idx == self.num_experts:
+                continue
+            top_k_pos, token_idx = t.where(expert_mask[expert_idx])
+            current_state = hidden_states[token_idx]
+            gate_up = current_state @ self.gate_up_proj[expert_idx] + self.gate_up_proj_bias[expert_idx]
+            gate, up = gate_up[..., ::2], gate_up[..., 1::2]
+            gate = gate.clamp(min=None, max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
+            gate_factor = t.sigmoid(gate * self.alpha)
+            if identity_rule:
+                gate_factor = gate_factor.detach()
+            glu = gate * gate_factor
+            gated_output = (up + 1) * glu
+            if half_rule:
+                gated_output = _halve_gradient(gated_output)
+            out = gated_output @ self.down_proj[expert_idx] + self.down_proj_bias[expert_idx]
+            weighted_output = out * routing_weights[token_idx, top_k_pos, None]
+            next_states.index_add_(0, token_idx, weighted_output.to(hidden_states.dtype))
+        return next_states
 
     return forward
 
@@ -707,6 +774,37 @@ def apply_lrp_rules(model: nn.Module, lrp_config: LrpRuleConfig) -> Iterator[Lrp
                     ),
                 )
                 report.moe_experts.append(name)
+            elif cls in _REFUSED_EXPERTS_CLASSES:
+                if lrp_config.routed_experts:
+                    raise RuntimeError(
+                        f"{cls!r} at {name!r} runs fused quantized kernels that bypass the LRP "
+                        "surgery — load the model dequantized (bf16 experts) for RelP fits."
+                    )
+            elif cls in _KNOWN_GPTOSS_EXPERTS:
+                if not lrp_config.routed_experts:
+                    continue  # minimal RelP scope: routed experts keep standard grads
+                required_attributes = (
+                    "gate_up_proj",
+                    "gate_up_proj_bias",
+                    "down_proj",
+                    "down_proj_bias",
+                    "alpha",
+                    "limit",
+                    "num_experts",
+                )
+                if not all(hasattr(module, attr) for attr in required_attributes):
+                    raise RuntimeError(
+                        f"gpt-oss experts class {cls!r} at {name!r} lacks one of "
+                        f"{required_attributes} — verify its forward matches the GptOssExperts "
+                        "loop before registering."
+                    )
+                _patch(
+                    module,
+                    _make_gptoss_experts_lrp_forward(
+                        lrp_config.identity_rule, lrp_config.half_rule, lrp_config.router_detach
+                    ),
+                )
+                report.moe_experts.append(name)
             elif cls in _KNOWN_MOE_BLOCKS:
                 if not (lrp_config.shared_gate_detach or lrp_config.shared_expert_scale != 1.0):
                     continue  # shared-expert gate + content keep stock grads
@@ -764,7 +862,9 @@ def apply_lrp_rules(model: nn.Module, lrp_config: LrpRuleConfig) -> Iterator[Lrp
             (
                 "identity_rule/half_rule",
                 lrp_config.identity_rule or lrp_config.half_rule,
-                report.mlp_rule,
+                # The rules act in dense gated MLPs or, under routed_experts, inside the routed
+                # experts (gpt-oss has no dense MLP: its experts are the only gated products).
+                report.mlp_rule + (report.moe_experts if lrp_config.routed_experts else []),
             ),
             ("routed_experts", lrp_config.routed_experts, report.moe_experts),
             (
